@@ -144,7 +144,8 @@ export class AgentBrowserUpstream {
   }
 
   async available(): Promise<boolean> {
-    return (await this.opts.exec(this.opts.bin, [...this.prefixArgs(), "--version"], { timeoutMs: 5000 })).exitCode === 0;
+    const probeTimeoutMs = Math.min(this.opts.timeoutMs, 15_000);
+    return (await this.opts.exec(this.opts.bin, [...this.prefixArgs(), "--version"], { timeoutMs: probeTimeoutMs })).exitCode === 0;
   }
 
   private commandArgs(args: string[], options: { observe?: boolean } = {}): string[] {

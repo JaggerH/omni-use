@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { accessSync, constants as fsConstants } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -30,7 +31,7 @@ import {
 export const MOBILE_MCP_ARGS = ["-y", "@mobilenext/mobile-mcp@latest"];
 export const MOBILE_MCP_INSTALL_HINT =
   'Official @mobilenext/mobile-mcp is bundled inside any-use, so no separate global install is required (optional fallback/override: `npx -y @mobilenext/mobile-mcp@latest`; MCP config command `npx`, args `["-y", "@mobilenext/mobile-mcp@latest"]`). Requires Xcode + an iOS Simulator (or a paired physical iOS device).';
-  'Official upstream missing: run `npx -y @mobilenext/mobile-mcp@latest` (one-line MCP config: command `npx`, args `["-y", "@mobilenext/mobile-mcp@latest"]`). Requires Xcode + an iOS Simulator (or a paired physical iOS device).';
+export const DEFAULT_MOBILE_PROBE_TIMEOUT_MS = 15_000;
 
 export interface MobileMcpToolResult {
   content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
@@ -51,7 +52,7 @@ const defaultExec: MobileExecFn = (command, args, options = {}) =>
     execFile(
       command,
       args,
-      { timeout: options.timeoutMs ?? 5000, maxBuffer: 8 * 1024 * 1024 },
+      { timeout: options.timeoutMs ?? DEFAULT_MOBILE_PROBE_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
       (error, stdout, stderr) => {
         if (error === null) return resolve({ stdout: String(stdout), stderr: String(stderr), exitCode: 0 });
         const code = (error as NodeJS.ErrnoException).code;
@@ -626,6 +627,15 @@ export interface MobileDriverCapabilities extends DriverCapabilities {
 
 const ACTIONS = ["click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus"];
 
+function isReadableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 abstract class MobileBase implements AnyDriver {
   abstract readonly surface: "android" | "ios";
   readonly name = "mobile-mcp";
@@ -634,7 +644,7 @@ abstract class MobileBase implements AnyDriver {
   private owned: (MobileMcpCaller & { close(): Promise<void> }) | undefined;
   private detection?: Promise<boolean>;
   private readonly refs = new Map<string, Map<string, A11yNode>>();
-  private readonly resolvedBin: ResolvedMobileMcpBin | null;
+  private resolvedBin: ResolvedMobileMcpBin | null;
 
   constructor(opts: MobileDriverOptions = {}) {
     this.opts = opts;
@@ -643,36 +653,60 @@ abstract class MobileBase implements AnyDriver {
   }
 
   protected abstract hint(): string;
-  protected abstract format(device: MobileDeviceInfo): { target: string; title?: string } | undefined;;
+  protected abstract format(device: MobileDeviceInfo): { target: string; title?: string } | undefined;
+
+  private async probeAvailable(): Promise<boolean> {
+    if (this.opts.detect !== undefined) return Boolean(await this.opts.detect());
+    const resolvedBin = this.resolvedBin ?? resolveMobileMcpBin(this.opts);
+    if (resolvedBin !== null && this.resolvedBin === null) {
+      this.resolvedBin = resolvedBin;
+    }
+    if (this.opts.exec === undefined && resolvedBin?.bundled === true) {
+      const entryPath = resolvedBin.prefixArgs[0];
+      return entryPath !== undefined && isReadableFile(entryPath);
+    }
+    const exec = this.opts.exec ?? defaultExec;
+    const timeoutMs = this.opts.timeoutMs ?? DEFAULT_MOBILE_PROBE_TIMEOUT_MS;
+    if (this.opts.exec === undefined && resolvedBin !== null) {
+      return (
+        await exec(resolvedBin.command, [...resolvedBin.prefixArgs, "--help"], { timeoutMs })
+      ).exitCode === 0;
+    }
+    if (
+      this.opts.exec !== undefined &&
+      (this.opts.command !== undefined || (this.opts.env !== undefined && resolvedBin !== null))
+    ) {
+      return (
+        await exec(
+          resolvedBin?.command ?? (this.opts.command as string),
+          [...(resolvedBin?.prefixArgs ?? []), "--help"],
+          { timeoutMs }
+        )
+      ).exitCode === 0;
+    }
+    return (
+      await exec("npx", ["--no-install", "@mobilenext/mobile-mcp", "--help"], { timeoutMs })
+    ).exitCode === 0;
+  }
 
   private async available(): Promise<boolean> {
     if (this.opts.caller !== undefined) return true;
     if (this.detection === undefined) {
-      this.detection = (async () => {
-        if (this.opts.detect !== undefined) return Boolean(await this.opts.detect());
-        const exec = this.opts.exec ?? defaultExec;
-        const timeoutMs = this.opts.timeoutMs ?? 5000;
-        if (
-          this.opts.exec === undefined &&
-          this.resolvedBin !== null
-        ) {
-          return (
-            await exec(this.resolvedBin.command, [...this.resolvedBin.prefixArgs, "--help"], { timeoutMs })
-          ).exitCode === 0;
+      const pending = this.probeAvailable().then(
+        (ok) => {
+          if (!ok && this.detection === pending) {
+            this.detection = undefined;
+          }
+          return ok;
+        },
+        (error) => {
+          if (this.detection === pending) {
+            this.detection = undefined;
+          }
+          throw error;
         }
-        if (this.opts.exec !== undefined && this.opts.command !== undefined) {
-          return (
-            await exec(
-              this.resolvedBin?.command ?? this.opts.command,
-              [...(this.resolvedBin?.prefixArgs ?? []), "--help"],
-              { timeoutMs }
-            )
-          ).exitCode === 0;
-        }
-        return (
-          await exec("npx", ["--no-install", "@mobilenext/mobile-mcp", "--help"], { timeoutMs })
-        ).exitCode === 0;
-      })();
+      );
+      this.detection = pending;
     }
     return this.detection;
   }
@@ -731,7 +765,7 @@ abstract class MobileBase implements AnyDriver {
       if (target.surface !== "android") {
         throw new AnyError(
           "invalid_argument",
-          `IosDriver only supports android targets, got surface "${target.surface}".`
+          `AndroidDriver only supports android targets, got surface "${target.surface}".`
         );
       }
       return target.serial;

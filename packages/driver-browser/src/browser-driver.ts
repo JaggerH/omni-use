@@ -352,11 +352,28 @@ export class BrowserDriver implements AnyDriver {
 
   private async detect(): Promise<BrowserUpstreamDetection> {
     if (this.detectionPromise === undefined) {
-      this.detectionPromise = (async (): Promise<BrowserUpstreamDetection> => {
+      const pending = (async (): Promise<BrowserUpstreamDetection> => {
         if (this.opts.detect !== undefined) return this.opts.detect();
         const [agentBrowser, chromeDevtoolsMcp] = await Promise.all([this.agent.available(), this.mcp.available()]);
         return { agentBrowser, chromeDevtoolsMcp };
-      })();
+      })().then(
+        (result) => {
+          const selected = this.selectUpstream(result);
+          const selectedInstalled =
+            selected === "agent-browser" ? result.agentBrowser : result.chromeDevtoolsMcp;
+          if (!selectedInstalled && this.detectionPromise === pending) {
+            this.detectionPromise = undefined;
+          }
+          return result;
+        },
+        (error) => {
+          if (this.detectionPromise === pending) {
+            this.detectionPromise = undefined;
+          }
+          throw error;
+        }
+      );
+      this.detectionPromise = pending;
     }
     return this.detectionPromise;
   }

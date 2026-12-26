@@ -1195,16 +1195,17 @@ export class ChromeDevtoolsMcpUpstream {
 
   async available(): Promise<boolean> {
     if (this.opts.caller !== undefined) return true;
+    const probeTimeoutMs = Math.min(this.opts.timeoutMs, 15_000);
     if ((this.opts.prefixArgs ?? []).length > 0) {
       return (
         await this.opts.exec(this.opts.command, [...(this.opts.prefixArgs ?? []), "--version"], {
-          timeoutMs: 5000
+          timeoutMs: probeTimeoutMs
         })
       ).exitCode === 0;
     }
     return (
       await this.opts.exec("npx", ["--no-install", "chrome-devtools-mcp", "--version"], {
-        timeoutMs: 5000
+        timeoutMs: probeTimeoutMs
       })
     ).exitCode === 0;
   }

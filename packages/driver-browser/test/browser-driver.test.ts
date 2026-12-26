@@ -750,4 +750,81 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
       await server.close();
     }
   });
+
+  it("does not permanently cache negative or rejected availability detection and coalesces concurrent probes", async () => {
+    let calls = 0;
+    let releaseFirst: ((v: { agentBrowser: boolean; chromeDevtoolsMcp: boolean }) => void) | undefined;
+    const driver = new BrowserDriver({
+      detect: () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return Promise.resolve({ agentBrowser: false, chromeDevtoolsMcp: true });
+      }
+    });
+
+    const p1 = driver.capabilities();
+    const p2 = driver.capabilities();
+    expect(calls).toBe(1);
+    releaseFirst?.({ agentBrowser: false, chromeDevtoolsMcp: false });
+    const [c1, c2] = await Promise.all([p1, p2]);
+    expect(c1.installed).toBe(false);
+    expect(c2.installed).toBe(false);
+    expect(calls).toBe(1);
+
+    // Retry succeeds and positive detection is cached.
+    const c3 = await driver.capabilities();
+    expect(c3.installed).toBe(true);
+    expect(c3.upstream).toBe("chrome-devtools-mcp");
+    expect(calls).toBe(2);
+    const c4 = await driver.capabilities();
+    expect(c4.installed).toBe(true);
+    expect(calls).toBe(2);
+
+    // Pinned upstream missing on first check recovers on next call.
+    let pinnedCalls = 0;
+    const pinnedDriver = new BrowserDriver({
+      upstream: "chrome-devtools-mcp",
+      detect: async () => {
+        pinnedCalls += 1;
+        if (pinnedCalls === 1) return { agentBrowser: true, chromeDevtoolsMcp: false };
+        return { agentBrowser: true, chromeDevtoolsMcp: true };
+      }
+    });
+    expect((await pinnedDriver.capabilities()).installed).toBe(false);
+    expect((await pinnedDriver.capabilities()).installed).toBe(true);
+    expect((await pinnedDriver.capabilities()).installed).toBe(true);
+    expect(pinnedCalls).toBe(2);
+
+    // Transient rejection is not permanently cached.
+    let rejectCalls = 0;
+    const rejectDriver = new BrowserDriver({
+      detect: async () => {
+        rejectCalls += 1;
+        if (rejectCalls === 1) throw new Error("transient browser detect failure");
+        return { agentBrowser: true, chromeDevtoolsMcp: false };
+      }
+    });
+    await expect(rejectDriver.capabilities()).rejects.toThrow("transient browser detect failure");
+    expect((await rejectDriver.capabilities()).installed).toBe(true);
+    expect(rejectCalls).toBe(2);
+  });
+
+  it("uses a 15s probe timeout by default when probing browser upstreams", async () => {
+    const seen: Array<{ command: string; args: string[]; timeoutMs?: number }> = [];
+    const driver = new BrowserDriver({
+      exec: async (command, args, options) => {
+        seen.push({ command, args, timeoutMs: options?.timeoutMs });
+        return { stdout: "1.0.0", stderr: "", exitCode: 0 };
+      }
+    });
+    expect((await driver.capabilities()).installed).toBe(true);
+    expect(seen.length).toBe(2);
+    for (const call of seen) {
+      expect(call.timeoutMs).toBe(15_000);
+    }
+  });
 });

@@ -2697,4 +2697,97 @@ describe("orca computer real CLI compatibility", () => {
       "--direction", "down", "--pages", "1", "--session", "s_test", "--no-screenshot", "--json"
     ]);
   });
+
+  it("does not permanently cache negative desktop backend detection and coalesces concurrent probes", async () => {
+    let probePhase = 0;
+    let versionCalls = 0;
+    let releaseFirst: ((res: ExecCommandResult) => void) | undefined;
+    const seenTimeouts: Array<number | undefined> = [];
+
+    const exec: ExecCommandFn = (command, args, options) => {
+      if (command === "agent-desktop" && args[0] === "--version") {
+        versionCalls += 1;
+        seenTimeouts.push(options?.timeoutMs);
+        if (probePhase === 0) {
+          return new Promise<ExecCommandResult>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return Promise.resolve({ stdout: "1.4.1\n", stderr: "", exitCode: 0 });
+      }
+      if (command === "agent-desktop" && args[0] === "status") {
+        return Promise.resolve(
+          jsonOk(
+            agEnvelope("status", {
+              platform: "linux",
+              version: "1.4.1",
+              permissions: {
+                accessibility: { state: "granted" },
+                screen_recording: { state: "granted" }
+              }
+            })
+          )
+        );
+      }
+      return Promise.resolve({ stdout: "", stderr: "not found", exitCode: 127 });
+    };
+
+    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
+    const p1 = driver.backendInfo();
+    const p2 = driver.backendInfo();
+    expect(versionCalls).toBe(1);
+    releaseFirst?.({ stdout: "", stderr: "timed out", exitCode: 124 });
+    const [b1, b2] = await Promise.all([p1, p2]);
+    expect(b1.installed).toBe(false);
+    expect(b2.installed).toBe(false);
+    expect(versionCalls).toBe(1);
+    expect(seenTimeouts[0]).toBe(15_000);
+
+    // Subsequent call after failure retries and succeeds, then caches the backend.
+    probePhase = 1;
+    const caps = await driver.capabilities();
+    expect(caps.installed).toBe(true);
+    expect(caps.backend).toBe("agent-desktop");
+    expect(versionCalls).toBe(2);
+
+    const b3 = await driver.backendInfo();
+    expect(b3.installed).toBe(true);
+    expect(versionCalls).toBe(2);
+  });
+
+  it("does not permanently cache negative availability in OpenComputerUseMcpBackend and coalesces concurrent probes", async () => {
+    let calls = 0;
+    let releaseFirst: ((res: ExecCommandResult) => void) | undefined;
+    const seenTimeouts: Array<number | undefined> = [];
+
+    const backend = new OpenComputerUseMcpBackend({
+      command: "open-computer-use",
+      platform: "linux",
+      exec: (_command, _args, options) => {
+        calls += 1;
+        seenTimeouts.push(options?.timeoutMs);
+        if (calls === 1) {
+          return new Promise<ExecCommandResult>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return Promise.resolve({ stdout: "1.0.0\n", stderr: "", exitCode: 0 });
+      }
+    });
+
+    const p1 = backend.available();
+    const p2 = backend.available();
+    expect(calls).toBe(1);
+    releaseFirst?.({ stdout: "", stderr: "timed out", exitCode: 127 });
+    const [a1, a2] = await Promise.all([p1, p2]);
+    expect(a1).toBe(false);
+    expect(a2).toBe(false);
+    expect(seenTimeouts[0]).toBe(15_000);
+
+    // Retry succeeds and positive result is cached.
+    expect(await backend.available()).toBe(true);
+    expect(calls).toBe(2);
+    expect(await backend.available()).toBe(true);
+    expect(calls).toBe(2);
+  });
 });

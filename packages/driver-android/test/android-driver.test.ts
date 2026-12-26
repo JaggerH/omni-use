@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseTarget } from "@any-use/core";
 import {
   AndroidDriver,
+  DEFAULT_MOBILE_PROBE_TIMEOUT_MS,
   MOBILE_MCP_INSTALL_HINT,
   createAndroidDriver,
   type MobileMcpCaller,
@@ -447,15 +451,150 @@ describe("AndroidDriver: thin @mobilenext/mobile-mcp v1.0.23 wrapper", () => {
   });
 
   it("probes npx via injectable exec when no caller is injected", async () => {
-    const seen: string[][] = [];
+    const seen: Array<{ command: string; args: string[]; timeoutMs?: number }> = [];
     const driver = new AndroidDriver({
-      exec: async (command, args) => {
-        seen.push([command, ...args]);
+      exec: async (command, args, options) => {
+        seen.push({ command, args, timeoutMs: options?.timeoutMs });
         return { stdout: "", stderr: "", exitCode: 0 };
       }
     });
     const caps = await driver.capabilities();
     expect(caps.installed).toBe(true);
-    expect(seen[0]).toEqual(["npx", "--no-install", "@mobilenext/mobile-mcp", "--help"]);
+    expect([seen[0]?.command, ...(seen[0]?.args ?? [])]).toEqual([
+      "npx",
+      "--no-install",
+      "@mobilenext/mobile-mcp",
+      "--help"
+    ]);
+    expect(seen[0]?.timeoutMs).toBe(DEFAULT_MOBILE_PROBE_TIMEOUT_MS);
+    expect(seen[0]?.timeoutMs).toBe(15_000);
+  });
+
+  it("reports Android/adb install hint without mentioning Xcode or iOS Simulator", async () => {
+    expect(MOBILE_MCP_INSTALL_HINT).toMatch(/android/i);
+    expect(MOBILE_MCP_INSTALL_HINT).toMatch(/\badb\b/i);
+    expect(MOBILE_MCP_INSTALL_HINT).not.toMatch(/xcode/i);
+    expect(MOBILE_MCP_INSTALL_HINT).not.toMatch(/ios simulator/i);
+
+    const driver = createAndroidDriver({ detect: () => false });
+    const caps = await driver.capabilities();
+    expect(caps.notes).toMatch(/android/i);
+    expect(caps.notes).toMatch(/\badb\b/i);
+    expect(caps.notes).not.toMatch(/xcode/i);
+    expect(caps.notes).not.toMatch(/ios simulator/i);
+
+    await expect(driver.targets()).rejects.toMatchObject({
+      code: "unsupported_capability",
+      hint: expect.stringMatching(/adb/i)
+    });
+    try {
+      await driver.targets();
+      expect.unreachable("expected unsupported_capability");
+    } catch (error) {
+      const hint = (error as { hint?: string }).hint ?? "";
+      expect(hint).toMatch(/android/i);
+      expect(hint).toMatch(/\badb\b/i);
+      expect(hint).not.toMatch(/xcode/i);
+      expect(hint).not.toMatch(/ios simulator/i);
+    }
+  });
+
+  it("does not permanently cache negative or rejected availability probes, and caches positive results", async () => {
+    let attempts = 0;
+    const execDriver = new AndroidDriver({
+      exec: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return { stdout: "", stderr: "timed out", exitCode: 127 };
+        }
+        return { stdout: "usage", stderr: "", exitCode: 0 };
+      }
+    });
+
+    expect((await execDriver.capabilities()).installed).toBe(false);
+    expect(attempts).toBe(1);
+    expect((await execDriver.capabilities()).installed).toBe(true);
+    expect(attempts).toBe(2);
+    // Positive detection is cached so subsequent calls do not re-probe.
+    expect((await execDriver.capabilities()).installed).toBe(true);
+    expect(attempts).toBe(2);
+
+    // Rejection on first detect() also clears cache so the next call retries.
+    let detectCalls = 0;
+    const detectDriver = createAndroidDriver({
+      detect: async () => {
+        detectCalls += 1;
+        if (detectCalls === 1) throw new Error("transient probe error");
+        if (detectCalls === 2) return false;
+        return true;
+      }
+    });
+    await expect(detectDriver.capabilities()).rejects.toThrow("transient probe error");
+    expect((await detectDriver.capabilities()).installed).toBe(false);
+    expect((await detectDriver.capabilities()).installed).toBe(true);
+    expect((await detectDriver.capabilities()).installed).toBe(true);
+    expect(detectCalls).toBe(3);
+  });
+
+  it("coalesces concurrent in-flight availability probes and retries after a failed probe settles", async () => {
+    let probeCount = 0;
+    let releaseFirst: ((ok: boolean) => void) | undefined;
+    const driver = createAndroidDriver({
+      detect: () => {
+        probeCount += 1;
+        if (probeCount === 1) {
+          return new Promise<boolean>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return true;
+      }
+    });
+
+    const p1 = driver.capabilities();
+    const p2 = driver.capabilities();
+    expect(probeCount).toBe(1);
+    releaseFirst?.(false);
+    const [c1, c2] = await Promise.all([p1, p2]);
+    expect(c1.installed).toBe(false);
+    expect(c2.installed).toBe(false);
+    expect(probeCount).toBe(1);
+
+    // Third call after settlement retries and succeeds, then caches positive result.
+    const c3 = await driver.capabilities();
+    expect(c3.installed).toBe(true);
+    expect(probeCount).toBe(2);
+    const c4 = await driver.capabilities();
+    expect(c4.installed).toBe(true);
+    expect(probeCount).toBe(2);
+  });
+
+  it("fast-detects bundled @mobilenext/mobile-mcp without spawning, while missing override still returns false and retries", async () => {
+    const start = Date.now();
+    const bundledDriver = new AndroidDriver({ env: {} });
+    const bundledCaps = await bundledDriver.capabilities();
+    const elapsedMs = Date.now() - start;
+    expect(bundledCaps.installed).toBe(true);
+    expect(elapsedMs).toBeLessThan(1000);
+
+    // Explicitly overridden nonexistent binary must return false.
+    const missingBinDriver = new AndroidDriver({
+      env: { ANY_USE_MOBILE_MCP_BIN: "definitely-nonexistent-mobile-mcp-bin-xyz" }
+    });
+    expect((await missingBinDriver.capabilities()).installed).toBe(false);
+
+    // Explicitly overridden JS script that is initially missing recovers once created.
+    const tmpDir = mkdtempSync(join(os.tmpdir(), "any-use-mobile-neg-cache-"));
+    try {
+      const scriptPath = join(tmpDir, "fake-mobile-mcp.mjs");
+      const overrideDriver = new AndroidDriver({
+        env: { ANY_USE_MOBILE_MCP_BIN: scriptPath }
+      });
+      expect((await overrideDriver.capabilities()).installed).toBe(false);
+      writeFileSync(scriptPath, "process.exit(0);\n", "utf8");
+      expect((await overrideDriver.capabilities()).installed).toBe(true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
