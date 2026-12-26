@@ -231,7 +231,7 @@ export class DesktopA11yDriver implements AnyDriver {
       if (this.options.backend !== undefined) {
         this.backendPromise = Promise.resolve(this.options.backend);
       } else {
-        this.backendPromise = detectDesktopBackend({
+        const pending = detectDesktopBackend({
           ...(this.options.exec !== undefined ? { exec: this.options.exec } : {}),
           ...(this.options.platform !== undefined ? { platform: this.options.platform } : {}),
           ...(this.options.env !== undefined ? { env: this.options.env } : {}),
@@ -241,7 +241,21 @@ export class DesktopA11yDriver implements AnyDriver {
           ...(this.options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: this.options.winForegroundSettleMs } : {}),
           ...(this.options.permissionCacheTtlMs !== undefined ? { permissionCacheTtlMs: this.options.permissionCacheTtlMs } : {}),
           ...(this.options.now !== undefined ? { now: this.options.now } : {})
-        });
+        }).then(
+          (detected) => {
+            if (detected === null && this.backendPromise === pending) {
+              this.backendPromise = undefined;
+            }
+            return detected;
+          },
+          (error) => {
+            if (this.backendPromise === pending) {
+              this.backendPromise = undefined;
+            }
+            throw error;
+          }
+        );
+        this.backendPromise = pending;
       }
     }
     const backend = await this.backendPromise;

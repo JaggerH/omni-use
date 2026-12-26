@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseTarget } from "@any-use/core";
 import {
+  DEFAULT_MOBILE_PROBE_TIMEOUT_MS,
   IosDriver,
   MOBILE_MCP_INSTALL_HINT,
   createIosDriver,
@@ -417,5 +421,79 @@ describe("IosDriver: thin @mobilenext/mobile-mcp v1.0.23 wrapper", () => {
       });
     }
     expect(MOBILE_MCP_INSTALL_HINT).toContain("Xcode");
+    expect(MOBILE_MCP_INSTALL_HINT).toContain("iOS Simulator");
+  });
+
+  it("does not permanently cache negative or rejected availability probes, and coalesces concurrent probes", async () => {
+    let attempts = 0;
+    let releaseFirst: ((result: { stdout: string; stderr: string; exitCode: number }) => void) | undefined;
+    const seenTimeouts: Array<number | undefined> = [];
+    const driver = new IosDriver({
+      exec: (_command, _args, options) => {
+        attempts += 1;
+        seenTimeouts.push(options?.timeoutMs);
+        if (attempts === 1) {
+          return new Promise((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return Promise.resolve({ stdout: "usage", stderr: "", exitCode: 0 });
+      }
+    });
+
+    const p1 = driver.capabilities();
+    const p2 = driver.capabilities();
+    expect(attempts).toBe(1);
+    releaseFirst?.({ stdout: "", stderr: "timed out", exitCode: 127 });
+    const [c1, c2] = await Promise.all([p1, p2]);
+    expect(c1.installed).toBe(false);
+    expect(c2.installed).toBe(false);
+    expect(seenTimeouts[0]).toBe(DEFAULT_MOBILE_PROBE_TIMEOUT_MS);
+    expect(seenTimeouts[0]).toBe(15_000);
+
+    // Retry after failed probe succeeds and caches positive result.
+    expect((await driver.capabilities()).installed).toBe(true);
+    expect(attempts).toBe(2);
+    expect((await driver.capabilities()).installed).toBe(true);
+    expect(attempts).toBe(2);
+
+    // Rejected detect() is not permanently cached.
+    let detectCalls = 0;
+    const detectDriver = createIosDriver({
+      detect: async () => {
+        detectCalls += 1;
+        if (detectCalls === 1) throw new Error("cold start error");
+        return true;
+      }
+    });
+    await expect(detectDriver.capabilities()).rejects.toThrow("cold start error");
+    expect((await detectDriver.capabilities()).installed).toBe(true);
+    expect(detectCalls).toBe(2);
+  });
+
+  it("fast-detects bundled @mobilenext/mobile-mcp without spawning, while missing override still returns false and retries", async () => {
+    const start = Date.now();
+    const bundledDriver = new IosDriver({ env: {} });
+    const bundledCaps = await bundledDriver.capabilities();
+    expect(bundledCaps.installed).toBe(true);
+    expect(Date.now() - start).toBeLessThan(1000);
+
+    const missingBinDriver = new IosDriver({
+      env: { ANY_USE_MOBILE_MCP_BIN: "definitely-nonexistent-mobile-mcp-bin-xyz" }
+    });
+    expect((await missingBinDriver.capabilities()).installed).toBe(false);
+
+    const tmpDir = mkdtempSync(join(os.tmpdir(), "any-use-ios-neg-cache-"));
+    try {
+      const scriptPath = join(tmpDir, "fake-mobile-mcp.mjs");
+      const overrideDriver = new IosDriver({
+        env: { ANY_USE_MOBILE_MCP_BIN: scriptPath }
+      });
+      expect((await overrideDriver.capabilities()).installed).toBe(false);
+      writeFileSync(scriptPath, "process.exit(0);\n", "utf8");
+      expect((await overrideDriver.capabilities()).installed).toBe(true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

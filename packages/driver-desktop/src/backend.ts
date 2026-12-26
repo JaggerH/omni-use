@@ -3440,7 +3440,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
 
   private async probeCommand(command: string): Promise<boolean> {
     const baseOptions: ExecCommandOptions = {
-      timeoutMs: Math.min(this.timeoutMs, 5_000)
+      timeoutMs: Math.min(this.timeoutMs, 15_000)
     };
     if (Object.keys(this.baseEnv).length > 0) baseOptions.env = this.baseEnv;
     const version = await safeExec(this.exec, command, ["--version"], baseOptions);
@@ -3453,7 +3453,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   async available(): Promise<boolean> {
     if (this.caller !== undefined) return true;
     if (this.availabilityPromise === undefined) {
-      this.availabilityPromise = (async (): Promise<boolean> => {
+      const pending = (async (): Promise<boolean> => {
         const candidates = this.explicitCommand !== undefined
           ? [this.explicitCommand]
           : ["open-computer-use", "ocu"];
@@ -3464,7 +3464,21 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
           }
         }
         return false;
-      })();
+      })().then(
+        (ok) => {
+          if (!ok && this.availabilityPromise === pending) {
+            this.availabilityPromise = undefined;
+          }
+          return ok;
+        },
+        (error) => {
+          if (this.availabilityPromise === pending) {
+            this.availabilityPromise = undefined;
+          }
+          throw error;
+        }
+      );
+      this.availabilityPromise = pending;
     }
     return this.availabilityPromise;
   }
@@ -4069,7 +4083,7 @@ export async function detectDesktopBackend(options: DesktopBackendDetectOptions 
     ...(options.now !== undefined ? { now: options.now } : {})
   };  const probeOptions: ExecCommandOptions = {
     ...(options.env !== undefined ? { env: options.env } : {}),
-    timeoutMs: options.timeoutMs ?? 5_000
+    timeoutMs: options.timeoutMs ?? 15_000
   };
   const bundled = resolveAgentDesktopBin(options);
   if (bundled !== undefined) {
